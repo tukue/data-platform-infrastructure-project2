@@ -1,0 +1,77 @@
+# Dependabot detects updates; GitHub's protected main branch enforces CI.
+name: Dependabot auto-merge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  queue:
+    name: Queue compatible Dependabot updates
+    if: >-
+      github.repository == 'tukue/data-platform-infrastructure-project2' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.user.id == 49699333 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      (startsWith(github.event.pull_request.head.ref, 'dependabot/npm_and_yarn/') ||
+       startsWith(github.event.pull_request.head.ref, 'dependabot/pip/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # No checkout or execution of PR code with the write token.
+      - name: Fetch verified Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@21025c705c08248db411dc16f3619e6b5f9ea21a # v2
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Queue safe dependency-only changes
+        if: >-
+          (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+           steps.metadata.outputs.update-type == 'version-update:semver-minor') &&
+          steps.metadata.outputs.maintainer-changes == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEPENDENCIES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Unknown versions and pre-1.0 or prerelease updates need human review.
+          if ! jq -e 'type == "array" and length > 0 and
+            all(.[]; .maintainerChanges == false and (.prevVersion | type == "string" and test("^[1-9][0-9]*\\.[0-9]+(\\.[0-9]+)?$")) and
+                     (.newVersion | type == "string" and test("^[1-9][0-9]*\\.[0-9]+(\\.[0-9]+)?$")) and
+                     ((.prevVersion | split(".")[0]) == (.newVersion | split(".")[0])) )' <<<"$DEPENDENCIES" >/dev/null; then
+            echo "Uncertain version metadata; leaving PR for review."
+            exit 0
+          fi
+
+          # Never auto-merge changes to workflows, application code or IaC.
+          pr_files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | [.filename, .status] | @tsv')
+          if [[ -z "$pr_files" ]]; then
+            exit 1
+          fi
+          while IFS=$'\t' read -r path status; do
+            case "$path:$status" in
+              package.json:modified|package-lock.json:modified|consumer/requirements.txt:modified|consumer/requirements-dev.txt:modified) ;;
+              *) echo "Change outside dependency manifests; leaving PR for review."; exit 0 ;;
+            esac
+          done <<<"$pr_files"
+
+          # GitHub requires the current branch and all four checks to pass.
+          # Do not bypass protections or approve reviews automatically.
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
